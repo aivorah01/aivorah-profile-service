@@ -1,136 +1,86 @@
-const { makeSupabaseMock } = require('../helpers/supabaseMock');
-const mockSb = makeSupabaseMock();
-jest.mock('../../services/supabase', () => mockSb.supabase);
-
+// Automatic teacher <-> student linking: only between accounts that are NOT in
+// a school (in a school the Home Class and Teaching Classes decide), never
+// across schools, never deleting links, upserting on the real primary key.
+const state = { users: [], calls: [] };
+jest.mock('../../services/supabase', () => {
+  const make = (table) => {
+    const q = { _f: [], _op: 'select' };
+    const pass = (m) => (...a) => { q._f.push([m, ...a]); return q; };
+    q.select = pass('select'); q.eq = pass('eq'); q.in = pass('in'); q.is = pass('is');
+    q.delete = jest.fn(() => { state.calls.push(['delete', table]); q._op = 'delete'; return q; });
+    q.upsert = jest.fn(async (rows, opts) => { state.calls.push(['upsert', table, rows, opts]); return { data: null, error: null }; });
+    const run = () => {
+      if (table !== 'users') return { data: [], error: null };
+      let rows = state.users;
+      for (const [m, c, v] of q._f) {
+        if (m === 'eq') rows = rows.filter((r) => r[c] === v);
+        if (m === 'in') rows = rows.filter((r) => v.includes(r[c]));
+        if (m === 'is') rows = rows.filter((r) => (r[c] ?? null) === v);
+      }
+      return { data: rows, error: null };
+    };
+    q.maybeSingle = async () => ({ data: run().data[0] || null, error: null });
+    q.then = (resolve) => resolve(run());
+    return q;
+  };
+  return { from: jest.fn((t) => make(t)) };
+});
 const mockReadPreferences = jest.fn();
 jest.mock('../../services/preferences', () => ({ readPreferences: (...args) => mockReadPreferences(...args) }));
 
 const { syncStudentEnrollment, syncTeacherEnrollment, syncEnrollmentAfterProfileUpdate } = require('../../services/enrollment-service');
 
-const originalFrom = mockSb.supabase.from;
-
 beforeEach(() => {
-  jest.clearAllMocks();
-  mockSb.reset();
-  mockSb.supabase.from = originalFrom;
-  mockReadPreferences.mockResolvedValue({});
-});
-
-describe('syncStudentEnrollment', () => {
-  test('links to a real teacher whose teaches[] matches both curriculum AND grade', async () => {
-    const upsertSpy = jest.fn(() => Promise.resolve({ data: {}, error: null }));
-    const deleteChain = { eq: jest.fn(() => deleteChain), not: jest.fn(() => Promise.resolve({ data: {}, error: null })) };
-    mockSb.supabase.from = jest.fn((table) => {
-      if (table === 'users') {
-        return { select: jest.fn(() => ({ eq: jest.fn(() => ({ in: jest.fn(() => Promise.resolve({
-          data: [{ id: 't1', email: 'teacher1@a.com' }, { id: 't2', email: 'teacher2@a.com' }],
-        })) })) })) };
-      }
-      if (table === 'teacher_student') {
-        return { delete: jest.fn(() => deleteChain), upsert: upsertSpy };
-      }
-      return { select: jest.fn(() => ({ eq: jest.fn(() => Promise.resolve({ data: [] })) })) };
-    });
-    mockReadPreferences.mockResolvedValue({
-      'teacher1@a.com': { teaches: [{ curriculum: 'IB PYP', grade: 'Grade 4' }] },
-      'teacher2@a.com': { teaches: [{ curriculum: 'IB PYP', grade: 'Grade 5' }] }, // wrong grade — excluded
-    });
-
-    await syncStudentEnrollment({ userId: 's1', curriculum: 'IB PYP', grade: 'Grade 4' });
-
-    expect(upsertSpy).toHaveBeenCalledWith(
-      [{ teacher_id: 't1', student_id: 's1', subject: 'IB PYP' }],
-      { onConflict: 'teacher_id,student_id', ignoreDuplicates: true }
-    );
-  });
-
-  test('does nothing (no upsert) when no real teacher matches', async () => {
-    mockSb.supabase.from = jest.fn((table) => {
-      if (table === 'users') {
-        return { select: jest.fn(() => ({ eq: jest.fn(() => ({ in: jest.fn(() => Promise.resolve({ data: [] })) })) })) };
-      }
-      return { upsert: jest.fn(), delete: jest.fn() };
-    });
-
-    await expect(syncStudentEnrollment({ userId: 's1', curriculum: 'IB PYP', grade: 'Grade 4' })).resolves.toBeUndefined();
-    expect(mockReadPreferences).not.toHaveBeenCalled(); // short-circuits before reading prefs when there are zero teachers
+  state.calls = [];
+  state.users = [
+    { id: 's-free', role: 'student', school_id: null, grade: 'Grade 4', curriculum: 'IB PYP' },
+    { id: 's-school', role: 'student', school_id: 'school-1', grade: 'Grade 4', curriculum: 'IB PYP' },
+    { id: 't-free', role: 'teacher', school_id: null, email: 'free@a.com', curriculum: 'IB PYP' },
+    { id: 't-school', role: 'teacher', school_id: 'school-1', email: 'school@a.com', curriculum: 'IB PYP' },
+    { id: 't-other', role: 'teacher', school_id: 'school-2', email: 'other@a.com', curriculum: 'IB PYP' },
+  ];
+  mockReadPreferences.mockResolvedValue({
+    'free@a.com': { teaches: [{ curriculum: 'IB PYP', grade: 'Grade 4' }] },
+    'school@a.com': { teaches: [{ curriculum: 'IB PYP', grade: 'Grade 4' }] },
+    'other@a.com': { teaches: [{ curriculum: 'IB PYP', grade: 'Grade 4' }] },
   });
 });
+const upserts = () => state.calls.filter((c) => c[0] === 'upsert');
 
-describe('syncStudentEnrollment — legacy NCERT', () => {
-  test('a CBSE student matches teachers still stored as NCERT', async () => {
-    const upsertSpy = jest.fn(() => Promise.resolve({ data: {}, error: null }));
-    const deleteChain = { eq: jest.fn(() => deleteChain), not: jest.fn(() => Promise.resolve({ data: {}, error: null })) };
-    const inSpy = jest.fn(() => Promise.resolve({ data: [{ id: 't1', email: 'teacher1@a.com' }] }));
-    mockSb.supabase.from = jest.fn((table) => {
-      if (table === 'users') return { select: jest.fn(() => ({ eq: jest.fn(() => ({ in: inSpy })) })) };
-      return { delete: jest.fn(() => deleteChain), upsert: upsertSpy };
-    });
-    mockReadPreferences.mockResolvedValue({ 'teacher1@a.com': { teaches: [{ curriculum: 'NCERT', grade: 'Grade 8' }] } });
-
-    await syncStudentEnrollment({ userId: 's1', curriculum: 'CBSE', grade: 'Grade 8' });
-
-    expect(inSpy).toHaveBeenCalledWith('curriculum', ['CBSE', 'NCERT']);
-    expect(upsertSpy).toHaveBeenCalledWith(
-      [{ teacher_id: 't1', student_id: 's1', subject: 'CBSE' }],
-      { onConflict: 'teacher_id,student_id', ignoreDuplicates: true }
-    );
-  });
+test('an independent student links only to independent teachers, on the real primary key', async () => {
+  await syncStudentEnrollment({ userId: 's-free', curriculum: 'IB PYP', grade: 'Grade 4' });
+  expect(upserts()).toEqual([['upsert', 'teacher_student', [{ teacher_id: 't-free', student_id: 's-free', subject: 'IB PYP' }], { onConflict: 'teacher_id,student_id,subject', ignoreDuplicates: true }]]);
+  expect(state.calls.some((c) => c[0] === 'delete')).toBe(false);
 });
 
-describe('syncTeacherEnrollment', () => {
-  test('links to real students matching any of the teacher\'s taught curriculum+grade combos', async () => {
-    const upsertSpy = jest.fn(() => Promise.resolve({ data: {}, error: null }));
-    const deleteChain = { eq: jest.fn(() => deleteChain), not: jest.fn(() => Promise.resolve({ data: {}, error: null })) };
-    mockSb.supabase.from = jest.fn((table) => {
-      if (table === 'users') {
-        return { select: jest.fn(() => ({ eq: jest.fn(() => Promise.resolve({
-          data: [
-            { id: 's1', grade: 'Grade 4', curriculum: 'IB PYP' },
-            { id: 's2', grade: 'Grade 5', curriculum: 'IB PYP' }, // not taught — excluded
-          ],
-        })) })) };
-      }
-      if (table === 'teacher_student') {
-        return { delete: jest.fn(() => deleteChain), upsert: upsertSpy };
-      }
-      return {};
-    });
-
-    await syncTeacherEnrollment({ userId: 't1', curriculum: 'IB PYP', grade: 'Grade 4', teaches: [{ curriculum: 'IB PYP', grade: 'Grade 4' }] });
-
-    expect(upsertSpy).toHaveBeenCalledWith(
-      [{ teacher_id: 't1', student_id: 's1', subject: 'IB PYP' }],
-      { onConflict: 'teacher_id,student_id', ignoreDuplicates: true }
-    );
-  });
+test('a student in a school is never auto-linked (the school decides)', async () => {
+  await syncStudentEnrollment({ userId: 's-school', curriculum: 'IB PYP', grade: 'Grade 4' });
+  expect(state.calls).toEqual([]);
 });
 
-describe('syncEnrollmentAfterProfileUpdate — routing and safety', () => {
-  test('does real nothing when userId/curriculum/grade are missing', async () => {
-    mockSb.supabase.from = jest.fn(() => { throw new Error('should not be called'); });
+test('a teacher in a school is never auto-linked, and nothing is deleted', async () => {
+  await syncTeacherEnrollment({ userId: 't-school', curriculum: 'IB PYP', grade: 'Grade 4', teaches: [{ curriculum: 'IB PYP', grade: 'Grade 4' }] });
+  expect(state.calls).toEqual([]);
+});
 
-    await expect(syncEnrollmentAfterProfileUpdate({ role: 'student', userId: null, curriculum: 'IB PYP', grade: 'Grade 4' })).resolves.toBeUndefined();
-  });
+test('an independent teacher links only to independent students of a taught curriculum + grade', async () => {
+  state.users.push({ id: 's-free-5', role: 'student', school_id: null, grade: 'Grade 5', curriculum: 'IB PYP' });
+  await syncTeacherEnrollment({ userId: 't-free', curriculum: 'IB PYP', grade: 'Grade 4', teaches: [{ curriculum: 'IB PYP', grade: 'Grade 4' }] });
+  expect(upserts()[0][2]).toEqual([{ teacher_id: 't-free', student_id: 's-free', subject: 'IB PYP' }]);
+});
 
-  test('routes a real student role to syncStudentEnrollment (queries users for teachers)', async () => {
-    const usersFrom = jest.fn(() => ({ select: jest.fn(() => ({ eq: jest.fn(() => ({ eq: jest.fn(() => Promise.resolve({ data: [] })) })) })) }));
-    mockSb.supabase.from = usersFrom;
+test('legacy NCERT teachers still match CBSE students (independent accounts)', async () => {
+  state.users = [
+    { id: 's1', role: 'student', school_id: null, grade: 'Grade 8', curriculum: 'CBSE' },
+    { id: 't1', role: 'teacher', school_id: null, email: 'n@a.com', curriculum: 'NCERT' },
+  ];
+  mockReadPreferences.mockResolvedValue({ 'n@a.com': { teaches: [{ curriculum: 'NCERT', grade: 'Grade 8' }] } });
+  await syncStudentEnrollment({ userId: 's1', curriculum: 'CBSE', grade: 'Grade 8' });
+  expect(upserts()[0][2]).toEqual([{ teacher_id: 't1', student_id: 's1', subject: 'CBSE' }]);
+});
 
-    await syncEnrollmentAfterProfileUpdate({ role: 'student', userId: 's1', curriculum: 'IB PYP', grade: 'Grade 4' });
-
-    expect(usersFrom).toHaveBeenCalledWith('users');
-  });
-
-  test('a real failure inside the sync is swallowed — never throws, never blocks the profile save', async () => {
-    mockSb.supabase.from = jest.fn(() => { throw new Error('db exploded'); });
-
-    await expect(syncEnrollmentAfterProfileUpdate({ role: 'student', userId: 's1', curriculum: 'IB PYP', grade: 'Grade 4' })).resolves.toBeUndefined();
-  });
-
-  test('an unrecognized role (e.g. parent) does real nothing', async () => {
-    mockSb.supabase.from = jest.fn(() => { throw new Error('should not be called'); });
-
-    await expect(syncEnrollmentAfterProfileUpdate({ role: 'parent', userId: 'p1', curriculum: 'IB PYP', grade: 'Grade 4' })).resolves.toBeUndefined();
-  });
+test('routing: nothing without userId/curriculum/grade; failures never throw', async () => {
+  await expect(syncEnrollmentAfterProfileUpdate({ role: 'student', userId: null, curriculum: 'IB PYP', grade: 'Grade 4' })).resolves.toBeUndefined();
+  mockReadPreferences.mockRejectedValueOnce(new Error('boom'));
+  await expect(syncEnrollmentAfterProfileUpdate({ role: 'student', userId: 's-free', curriculum: 'IB PYP', grade: 'Grade 4' })).resolves.toBeUndefined();
 });

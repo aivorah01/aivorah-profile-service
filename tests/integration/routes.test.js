@@ -114,3 +114,26 @@ describe('POST /user/upload-photo', () => {
     expect(res.status).toBe(500);
   });
 });
+
+describe('PATCH /user/profile — teaches needs the signed-in teacher', () => {
+  const firebaseToken = require('../../services/firebaseToken');
+  afterEach(() => jest.restoreAllMocks());
+
+  test('no token -> 401, nothing saved', async () => {
+    const res = await request(app).patch('/user/profile').send({ email: 't@a.com', teaches: [{ curriculum: 'CBSE', grade: 'Grade 3', subjects: ['Maths'] }] });
+    expect(res.status).toBe(401);
+  });
+
+  test('a token for someone else -> 403', async () => {
+    jest.spyOn(firebaseToken, 'verifyIdToken').mockResolvedValue({ email: 'admin@a.com' });
+    const res = await request(app).patch('/user/profile').set('Authorization', 'Bearer x')
+      .send({ email: 't@a.com', teaches: [] });
+    expect(res.status).toBe(403);
+  });
+
+  test('a bad token -> 401', async () => {
+    jest.spyOn(firebaseToken, 'verifyIdToken').mockRejectedValue(new Error('bad'));
+    const res = await request(app).patch('/user/profile').set('Authorization', 'Bearer x').send({ email: 't@a.com', teaches: [] });
+    expect(res.status).toBe(401);
+  });
+});
