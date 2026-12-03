@@ -1,11 +1,27 @@
 const express = require('express');
+const firebaseToken = require('../services/firebaseToken');
 const router  = express.Router();
 const profileService = require('../services/profile-service');
 const supabase = require('../services/supabase');
 const { getPreferences, setPreferences } = require('../services/preferences');
 
+// A teacher's subjects (teaches) may only be changed by that teacher, signed in:
+// the Firebase token's email must be the profile's email. Other fields keep
+// working as before. (School admins manage classes in the school-admin service.)
+async function teachesChangeAllowed(req) {
+  if (!req.body || req.body.teaches === undefined) return { ok: true };
+  const match = /^Bearer (.+)$/.exec(req.headers.authorization || '');
+  if (!match) return { ok: false, status: 401, error: 'Sign in again to change the subjects you teach.' };
+  let identity;
+  try { identity = await firebaseToken.verifyIdToken(match[1]); } catch { return { ok: false, status: 401, error: 'Sign in again to change the subjects you teach.' }; }
+  const same = String(identity.email || '').toLowerCase().trim() === String(req.body.email || '').toLowerCase().trim();
+  return same ? { ok: true } : { ok: false, status: 403, error: 'You can only change your own subjects.' };
+}
+
 router.patch('/profile', async (req, res) => {
   try {
+    const gate = await teachesChangeAllowed(req);
+    if (!gate.ok) return res.status(gate.status).json({ error: gate.error });
     const result = await profileService.updateProfile(req.body ?? {});
     res.json(result);
   } catch (err) {
